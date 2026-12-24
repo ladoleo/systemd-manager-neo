@@ -22,6 +22,56 @@ function debugLog(...args) {
 function getSysConn() { return Gio.bus_get_sync(Gio.BusType.SYSTEM, null); }
 function getUsrConn() { return Gio.bus_get_sync(Gio.BusType.SESSION, null); }
 
+function getConnForBus(busType) {
+    if (busType === 'system')
+        return getSysConn();
+    if (busType === 'user')
+        return getUsrConn();
+    return null;
+}
+
+// Works reliably in both GNOME Shell (extension.js) and GTK4 prefs process (prefs.js)
+function dbusCall(conn, objectPath, iface, method, params = null, flags = Gio.DBusCallFlags.NONE) {
+    return new Promise((resolve, reject) => {
+        conn.call(
+            'org.freedesktop.systemd1',
+            objectPath,
+            iface,
+            method,
+            params,
+            null,
+            flags,
+            -1,
+            null,
+            (connection, res) => {
+                try {
+                    resolve(connection.call_finish(res));
+                } catch (e) {
+                    reject(e);
+                }
+            }
+        );
+    });
+}
+
+export function encodeUnitKey(name, busType) {
+    if (busType === 'system' || busType === 'user')
+        return `${busType}|${name}`;
+    return name;
+}
+
+export function parseUnitKey(entry) {
+    if (typeof entry !== 'string')
+        return { name: '', busType: null };
+
+    if (entry.startsWith('system|'))
+        return { name: entry.slice(7), busType: 'system' };
+    if (entry.startsWith('user|'))
+        return { name: entry.slice(5), busType: 'user' };
+
+    return { name: entry, busType: null };
+}
+
 // Helper formatting functions for UI display
 function formatUptime(ms) {
     const totalSec = Math.floor(ms / 1000);
@@ -44,29 +94,28 @@ function formatBytes(bytes) {
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
 
+function isSupportedUnit(name) {
+    return name && (name.endsWith('.service') || name.endsWith('.timer') || name.endsWith('.socket'));
+}
+
 export function invalidateUnitBusesCache() {
     _cachedUnitBuses = null;
 }
 
-export async function getLoadedServices() {
+async function listUnitsForBus(busType) {
     const units = [];
-
     try {
-        const resSys = await getSysConn().call(
-            'org.freedesktop.systemd1',
+        const conn = getConnForBus(busType);
+        const res = await dbusCall(
+            conn,
             '/org/freedesktop/systemd1',
             'org.freedesktop.systemd1.Manager',
-            'ListUnits',
-            null,
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null
+            'ListUnits'
         );
-        const unitsSys = resSys.recursiveUnpack()[0];
-        unitsSys.forEach(unit => {
+        const list = res.recursiveUnpack()[0];
+        list.forEach(unit => {
             const name = unit[0];
-            if (name.endsWith('.service') || name.endsWith('.timer') || name.endsWith('.socket')) {
+            if (isSupportedUnit(name)) {
                 units.push({
                     name,
                     description: unit[1],
@@ -74,96 +123,106 @@ export async function getLoadedServices() {
                     activeState: unit[3],
                     subState: unit[4],
                     objectPath: unit[6],
-                    busType: 'system',
+                    busType,
                 });
             }
         });
     } catch (e) {
-        debugLog('System DBus Error:', e);
+        debugLog(`${busType} ListUnits Error:`, e);
     }
-
-    try {
-        const resUsr = await getUsrConn().call(
-            'org.freedesktop.systemd1',
-            '/org/freedesktop/systemd1',
-            'org.freedesktop.systemd1.Manager',
-            'ListUnits',
-            null,
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null
-        );
-        const unitsUsr = resUsr.recursiveUnpack()[0];
-        unitsUsr.forEach(unit => {
-            const name = unit[0];
-            if (name.endsWith('.service') || name.endsWith('.timer') || name.endsWith('.socket')) {
-                units.push({
-                    name,
-                    description: unit[1],
-                    loadState: unit[2],
-                    activeState: unit[3],
-                    subState: unit[4],
-                    objectPath: unit[6],
-                    busType: 'user',
-                });
-            }
-        });
-    } catch (e) {
-        debugLog('User DBus Error:', e);
-    }
-
     return units;
 }
 
-// Resolve and cache bus types ('system' vs 'user') for all unit files on disk
+async function listUnitFilesForBus(busType) {
+    const files = [];
+    try {
+        const conn = getConnForBus(busType);
+        const res = await dbusCall(
+            conn,
+            '/org/freedesktop/systemd1',
+            'org.freedesktop.systemd1.Manager',
+            'ListUnitFiles'
+        );
+        const list = res.recursiveUnpack()[0];
+        list.forEach(f => {
+            const name = f[0].split('/').pop();
+            if (isSupportedUnit(name))
+                files.push({ name, bus: busType, state: f[1] });
+        });
+    } catch (e) {
+        debugLog(`${busType} ListUnitFiles Error:`, e);
+    }
+    return files;
+}
+
+export async function getLoadedServices() {
+    const [sysUnits, usrUnits] = await Promise.all([
+        listUnitsForBus('system'),
+        listUnitsForBus('user'),
+    ]);
+    return [...sysUnits, ...usrUnits];
+}
+
+// Resolve and cache bus types ('system' and/or 'user') for all unit files on disk
 export async function getUnitBuses(forceRefresh = false) {
     if (_cachedUnitBuses && !forceRefresh)
         return _cachedUnitBuses;
 
     const busMap = new Map();
+    const [sysFiles, usrFiles] = await Promise.all([
+        listUnitFilesForBus('system'),
+        listUnitFilesForBus('user'),
+    ]);
 
-    for (const [getConn, busType] of [[getSysConn, 'system'], [getUsrConn, 'user']]) {
-        try {
-            const res = await getConn().call(
-                'org.freedesktop.systemd1',
-                '/org/freedesktop/systemd1',
-                'org.freedesktop.systemd1.Manager',
-                'ListUnitFiles',
-                null,
-                null,
-                Gio.DBusCallFlags.NONE,
-                -1,
-                null
-            );
-            const files = res.recursiveUnpack()[0];
-            files.forEach(f => {
-                const name = f[0].split('/').pop();
-                if (name && (name.endsWith('.service') || name.endsWith('.timer') || name.endsWith('.socket')))
-                    busMap.set(name, busType);
-            });
-        } catch (e) {
-            debugLog(`${busType} ListUnitFiles Error:`, e);
-        }
+    for (const item of [...sysFiles, ...usrFiles]) {
+        if (!busMap.has(item.name))
+            busMap.set(item.name, new Set());
+        busMap.get(item.name).add(item.bus);
     }
 
     _cachedUnitBuses = busMap;
     return busMap;
 }
 
+// Combined discovery of both installed unit files and currently loaded/runtime units
+export async function getAllUnits() {
+    const [sysFiles, usrFiles, loadedUnits] = await Promise.all([
+        listUnitFilesForBus('system'),
+        listUnitFilesForBus('user'),
+        getLoadedServices(),
+    ]);
+
+    const unitMap = new Map();
+
+    for (const item of [...sysFiles, ...usrFiles]) {
+        const key = encodeUnitKey(item.name, item.bus);
+        if (!unitMap.has(key))
+            unitMap.set(key, item);
+    }
+
+    for (const unit of loadedUnits) {
+        const key = encodeUnitKey(unit.name, unit.busType);
+        if (!unitMap.has(key)) {
+            unitMap.set(key, {
+                name: unit.name,
+                bus: unit.busType,
+                state: 'runtime',
+            });
+        }
+    }
+
+    return Array.from(unitMap.values());
+}
+
 // Robust DBus property extractor (bypasses recursiveUnpack bugs)
 async function getDBusPropertySafe(conn, objectPath, iface, propName) {
     try {
-        const res = await conn.call(
-            'org.freedesktop.systemd1',
+        const res = await dbusCall(
+            conn,
             objectPath,
             'org.freedesktop.DBus.Properties',
             'Get',
-            new GLib.Variant('(ss)', [iface, propName]),
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null
+            new GLib.Variant('(ss)', [iface, propName])
         );
         const v = res.get_child_value(0).get_variant();
         const typeStr = v.get_type_string();
@@ -180,7 +239,10 @@ async function getDBusPropertySafe(conn, objectPath, iface, propName) {
 }
 
 export async function getServiceStats(objectPath, busType, includePath = true) {
-    const conn = busType === 'system' ? getSysConn() : getUsrConn();
+    const conn = getConnForBus(busType);
+    if (!conn)
+        return { uptime: 'N/A', ram: 'N/A', fragmentPath: 'N/A' };
+
     let uptimeStr = 'N/A';
     let ramStr = 'N/A';
     let fragmentPath = 'N/A';
@@ -194,79 +256,40 @@ export async function getServiceStats(objectPath, busType, includePath = true) {
     ]);
 
     if (ts && ts > 0) uptimeStr = formatUptime(Date.now() - (ts / 1000));
-    if (mem && mem > 0 && mem < 9007199254740991) ramStr = formatBytes(mem);
+    if (mem && mem > 0 && mem < Number.MAX_SAFE_INTEGER) ramStr = formatBytes(mem);
     if (path) fragmentPath = path;
 
     return { uptime: uptimeStr, ram: ramStr, fragmentPath };
 }
 
-function shouldFallbackToPkexec(err, busType) {
-    if (busType !== 'system')
-        return false;
-
-    const msg = err?.message || String(err);
-    if (msg.includes('Dismissed') || msg.includes('Cancelled') || msg.includes('NoSuchUnit'))
-        return false;
-
-    const isFlatpak = GLib.file_test('/.flatpak-info', GLib.FileTest.EXISTS);
-    return isFlatpak || msg.includes('InteractiveAuthorizationRequired') || msg.includes('NotSupported');
-}
-
-async function fallbackSystemctl(cmdAction, unitName, busType) {
-    try {
-        const isFlatpak = GLib.file_test('/.flatpak-info', GLib.FileTest.EXISTS);
-        let cmd = busType === 'system'
-            ? ['pkexec', 'systemctl', cmdAction, unitName]
-            : ['systemctl', '--user', cmdAction, unitName];
-
-        if (isFlatpak)
-            cmd = ['flatpak-spawn', '--host'].concat(cmd);
-
-        const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
-        return await new Promise((resolve) => {
-            proc.wait_async(null, (p, res) => {
-                try {
-                    p.wait_finish(res);
-                    resolve(p.get_successful());
-                } catch (e) {
-                    resolve(false);
-                }
-            });
-        });
-    } catch (e) {
-        return false;
-    }
-}
-
 async function executeAction(unitName, action, busType) {
+    const conn = getConnForBus(busType);
+    if (!conn || !unitName)
+        return false;
+
     const args = new GLib.Variant('(ss)', [unitName, 'replace']);
-    const conn = busType === 'system' ? getSysConn() : getUsrConn();
 
     try {
-        await conn.call(
-            'org.freedesktop.systemd1',
+        await dbusCall(
+            conn,
             '/org/freedesktop/systemd1',
             'org.freedesktop.systemd1.Manager',
             action,
             args,
-            null,
-            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
-            -1,
-            null
+            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
         );
         return true;
     } catch (e) {
         debugLog(`DBus ${action} failed for ${unitName} (${busType}):`, e);
-        if (shouldFallbackToPkexec(e, busType)) {
-            const cmdAction = action.replace('Unit', '').toLowerCase();
-            return await fallbackSystemctl(cmdAction, unitName, busType);
-        }
         return false;
     }
 }
 
 export async function getTimerNextRun(objectPath, busType) {
-    const conn = busType === 'system' ? getSysConn() : getUsrConn();
+    const conn = getConnForBus(busType);
+    if (!conn)
+        return 'N/A';
+
     const usec = await getDBusPropertySafe(conn, objectPath, 'org.freedesktop.systemd1.Timer', 'NextElapseUSecRealtime');
     if (usec && usec > 0)
         return new Date(usec / 1000).toLocaleString();
@@ -278,71 +301,61 @@ export async function stopService(unitName, busType) { return await executeActio
 export async function restartService(unitName, busType) { return await executeAction(unitName, 'RestartUnit', busType); }
 
 export async function enableService(unitName, busType) {
-    const conn = busType === 'system' ? getSysConn() : getUsrConn();
+    const conn = getConnForBus(busType);
+    if (!conn || !unitName)
+        return false;
+
     const args = new GLib.Variant('(asbb)', [[unitName], false, true]);
     try {
-        await conn.call(
-            'org.freedesktop.systemd1',
+        await dbusCall(
+            conn,
             '/org/freedesktop/systemd1',
             'org.freedesktop.systemd1.Manager',
             'EnableUnitFiles',
             args,
-            null,
-            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
-            -1,
-            null
+            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
         );
-        await conn.call(
-            'org.freedesktop.systemd1',
+        await dbusCall(
+            conn,
             '/org/freedesktop/systemd1',
             'org.freedesktop.systemd1.Manager',
             'Reload',
             null,
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null
+            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
         );
         return true;
     } catch (e) {
         debugLog(`DBus EnableUnitFiles failed for ${unitName} (${busType}):`, e);
-        if (shouldFallbackToPkexec(e, busType))
-            return await fallbackSystemctl('enable', unitName, busType);
         return false;
     }
 }
 
 export async function disableService(unitName, busType) {
-    const conn = busType === 'system' ? getSysConn() : getUsrConn();
+    const conn = getConnForBus(busType);
+    if (!conn || !unitName)
+        return false;
+
     const args = new GLib.Variant('(asb)', [[unitName], false]);
     try {
-        await conn.call(
-            'org.freedesktop.systemd1',
+        await dbusCall(
+            conn,
             '/org/freedesktop/systemd1',
             'org.freedesktop.systemd1.Manager',
             'DisableUnitFiles',
             args,
-            null,
-            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
-            -1,
-            null
+            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
         );
-        await conn.call(
-            'org.freedesktop.systemd1',
+        await dbusCall(
+            conn,
             '/org/freedesktop/systemd1',
             'org.freedesktop.systemd1.Manager',
             'Reload',
             null,
-            null,
-            Gio.DBusCallFlags.NONE,
-            -1,
-            null
+            Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
         );
         return true;
     } catch (e) {
         debugLog(`DBus DisableUnitFiles failed for ${unitName} (${busType}):`, e);
-        if (shouldFallbackToPkexec(e, busType))
-            return await fallbackSystemctl('disable', unitName, busType);
         return false;
     }
 }
@@ -353,34 +366,30 @@ export async function getUnitDetails(unitName, busType) {
     let fragmentPath = 'N/A';
     let uptime = 'N/A';
     let ram = 'N/A';
-    const conn = busType === 'system' ? getSysConn() : getUsrConn();
+
+    const conn = getConnForBus(busType);
+    if (!conn || !unitName)
+        return { activeState, subState, fragmentPath, uptime, ram };
+
     let objectPath = null;
 
     try {
         try {
-            const pathRes = await conn.call(
-                'org.freedesktop.systemd1',
+            const pathRes = await dbusCall(
+                conn,
                 '/org/freedesktop/systemd1',
                 'org.freedesktop.systemd1.Manager',
                 'GetUnit',
-                new GLib.Variant('(s)', [unitName]),
-                null,
-                Gio.DBusCallFlags.NONE,
-                -1,
-                null
+                new GLib.Variant('(s)', [unitName])
             );
             objectPath = pathRes.get_child_value(0).get_string()[0];
         } catch (e) {
-            const loadRes = await conn.call(
-                'org.freedesktop.systemd1',
+            const loadRes = await dbusCall(
+                conn,
                 '/org/freedesktop/systemd1',
                 'org.freedesktop.systemd1.Manager',
                 'LoadUnit',
-                new GLib.Variant('(s)', [unitName]),
-                null,
-                Gio.DBusCallFlags.NONE,
-                -1,
-                null
+                new GLib.Variant('(s)', [unitName])
             );
             objectPath = loadRes.get_child_value(0).get_string()[0];
         }
@@ -402,51 +411,39 @@ export async function getUnitDetails(unitName, busType) {
         debugLog(`Details Error for ${unitName}:`, e);
     }
 
-    // Ultimate Fallback: Parse `systemctl show` if DBus entirely failed us
-    if (fragmentPath === 'N/A' || activeState === 'N/A') {
-        try {
-            const isFlatpak = GLib.file_test('/.flatpak-info', GLib.FileTest.EXISTS);
-            let cmd = busType === 'system'
-                ? ['systemctl', 'show', unitName, '--property=ActiveState,SubState,FragmentPath,ActiveEnterTimestampMonotonic,MemoryCurrent']
-                : ['systemctl', '--user', 'show', unitName, '--property=ActiveState,SubState,FragmentPath,ActiveEnterTimestampMonotonic,MemoryCurrent'];
+    return { activeState, subState, fragmentPath, uptime, ram };
+}
 
-            if (isFlatpak) cmd = ['flatpak-spawn', '--host'].concat(cmd);
+// Launch the user's terminal emulator to follow unit logs via journalctl
+export function openUnitLogs(unitName, busType) {
+    if (!unitName || (busType !== 'system' && busType !== 'user'))
+        return false;
 
-            const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.STDOUT_PIPE);
-            const stdout = await new Promise((resolve) => {
-                proc.communicate_utf8_async(null, null, (p, res) => {
-                    try {
-                        resolve(p.communicate_utf8_finish(res)[1] || '');
-                    } catch (e) {
-                        resolve('');
-                    }
-                });
-            });
+    const terminals = [
+        { bin: 'ptyxis', arg: '--' },
+        { bin: 'kgx', arg: '-e' },
+        { bin: 'gnome-terminal', arg: '--' },
+        { bin: 'terminator', arg: '-x' },
+        { bin: 'kitty', arg: '--' },
+        { bin: 'alacritty', arg: '-e' },
+        { bin: 'konsole', arg: '-e' },
+        { bin: 'xterm', arg: '-e' },
+    ];
 
-            stdout.split('\n').forEach(line => {
-                const parts = line.split('=');
-                if (parts.length < 2) return;
-                const k = parts[0];
-                const val = parts.slice(1).join('=');
+    const journalArgs = busType === 'user'
+        ? ['journalctl', '--user', '-u', unitName, '-f']
+        : ['journalctl', '-u', unitName, '-f'];
 
-                if (k === 'ActiveState' && activeState === 'N/A') activeState = val;
-                if (k === 'SubState' && subState === 'N/A') subState = val;
-                if (k === 'FragmentPath' && val && fragmentPath === 'N/A') fragmentPath = val;
-                if (k === 'MemoryCurrent' && val !== '[not set]' && val !== 'infinity' && ram === 'N/A') {
-                    const bytes = parseInt(val, 10);
-                    if (!isNaN(bytes) && bytes > 0) ram = formatBytes(bytes);
-                }
-                if (k === 'ActiveEnterTimestampMonotonic' && val !== '0' && uptime === 'N/A') {
-                    const usec = parseInt(val, 10);
-                    if (!isNaN(usec) && usec > 0) {
-                        const nowMonotonic = GLib.get_monotonic_time();
-                        const diffMs = (nowMonotonic - usec) / 1000;
-                        if (diffMs > 0) uptime = formatUptime(diffMs);
-                    }
-                }
-            });
-        } catch (e) {}
+    for (const t of terminals) {
+        if (GLib.find_program_in_path(t.bin)) {
+            try {
+                Gio.Subprocess.new([t.bin, t.arg, ...journalArgs], Gio.SubprocessFlags.NONE);
+                return true;
+            } catch (e) {
+                debugLog(`Failed to launch ${t.bin}:`, e);
+            }
+        }
     }
 
-    return { activeState, subState, fragmentPath, uptime, ram };
+    return false;
 }

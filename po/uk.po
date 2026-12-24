@@ -256,3 +256,8 @@ msgstr "Немає що копіювати"
 
 msgid "Loading..."
 msgstr "Завантаження..."
+msgid "Not found"
+msgstr "Не знайдено"
+
+msgid "Unit not found"
+msgstr "Юніт не знайдено"

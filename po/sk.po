@@ -257,3 +257,8 @@ msgstr "Nič na kopírovanie"
 
 msgid "Loading..."
 msgstr "Načítava sa..."
+msgid "Not found"
+msgstr "Nenájdené"
+
+msgid "Unit not found"
+msgstr "Jednotka sa nenašla"

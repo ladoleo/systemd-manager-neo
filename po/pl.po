@@ -256,3 +256,8 @@ msgstr "Nie ma nic do skopiowania"
 
 msgid "Loading..."
 msgstr "Wczytywanie..."
+msgid "Not found"
+msgstr "Nie znaleziono"
+
+msgid "Unit not found"
+msgstr "Nie znaleziono jednostki"

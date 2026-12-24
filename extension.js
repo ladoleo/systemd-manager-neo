@@ -9,7 +9,6 @@
  */
 
 import Clutter from 'gi://Clutter';
-import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 
@@ -64,12 +63,15 @@ class Indicator extends PanelMenu.Button {
             loadingItem.sensitive = false;
             this._servicesSection.addMenuItem(loadingItem);
 
-            const [loadedServices, unitBuses] = await Promise.all([
+            const [loadedServices, initialUnitBuses] = await Promise.all([
                 Systemd.getLoadedServices(),
                 Systemd.getUnitBuses(),
             ]);
             if (currentBuildId !== this._buildId || !this._settings || !this._servicesSection)
                 return;
+
+            let unitBuses = initialUnitBuses;
+            let didRefreshBuses = false;
 
             const favorites = this._settings.get_strv('favorite-services') || [];
 
@@ -88,13 +90,22 @@ class Indicator extends PanelMenu.Button {
                 console.error('[Systemd Manager Neo] Error parsing groups:', e);
             }
 
-            const groupedServices = new Set();
+            const groupedEntries = new Set();
             Object.values(groups).forEach(groupData => {
                 if (Array.isArray(groupData?.services))
-                    groupData.services.forEach(s => groupedServices.add(s));
+                    groupData.services.forEach(s => groupedEntries.add(s));
             });
 
-            const standaloneFavorites = favorites.filter(s => !groupedServices.has(s));
+            const isEntryGrouped = (favEntry) => {
+                if (groupedEntries.has(favEntry))
+                    return true;
+                const parsed = Systemd.parseUnitKey(favEntry);
+                if (parsed.busType && groupedEntries.has(parsed.name))
+                    return true;
+                return false;
+            };
+
+            const standaloneFavorites = favorites.filter(s => !isEntryGrouped(s));
 
             if (favorites.length === 0 && Object.keys(groups).length === 0) {
                 this._servicesSection.removeAll();
@@ -104,16 +115,35 @@ class Indicator extends PanelMenu.Button {
                 return;
             }
 
-            const fetchServiceData = async (favName) => {
-                const loadedSvc = loadedServices.find(s => s.name === favName);
-                const isSocket = favName.endsWith('.socket');
-                let busType = loadedSvc ? loadedSvc.busType : unitBuses.get(favName);
+            const resolveBusForLegacy = async (unitName) => {
+                const matchingLoaded = loadedServices.filter(s => s.name === unitName);
+                if (matchingLoaded.length === 1)
+                    return matchingLoaded[0].busType;
+                if (matchingLoaded.length > 1)
+                    return 'user';
 
-                // Refresh cache once if a newly created unit file wasn't in the initial snapshot
-                if (!busType) {
-                    const refreshedBuses = await Systemd.getUnitBuses(true);
-                    busType = refreshedBuses.get(favName) || 'system';
+                let buses = unitBuses.get(unitName);
+                if ((!buses || buses.size === 0) && !didRefreshBuses) {
+                    didRefreshBuses = true;
+                    unitBuses = await Systemd.getUnitBuses(true);
+                    buses = unitBuses.get(unitName);
                 }
+
+                if (buses && buses.size > 0)
+                    return buses.has('user') ? 'user' : 'system';
+
+                return null;
+            };
+
+            const fetchServiceData = async (favEntry) => {
+                const parsed = Systemd.parseUnitKey(favEntry);
+                const unitName = parsed.name;
+                const isSocket = unitName.endsWith('.socket');
+                const busType = parsed.busType || await resolveBusForLegacy(unitName);
+
+                const loadedSvc = busType
+                    ? loadedServices.find(s => s.name === unitName && s.busType === busType)
+                    : null;
 
                 let timerName = null;
                 let loadedTimer = null;
@@ -121,25 +151,35 @@ class Indicator extends PanelMenu.Button {
                 let timerIsActive = false;
                 let timerText = null;
 
-                if (!isSocket) {
-                    timerName = favName.replace('.service', '.timer');
-                    loadedTimer = loadedServices.find(s => s.name === timerName);
-                    hasTimer = !!loadedTimer;
+                if (!isSocket && busType) {
+                    if (unitName.endsWith('.service'))
+                        timerName = unitName.replace(/\.service$/, '.timer');
+                    else if (unitName.endsWith('.timer'))
+                        timerName = unitName;
+
+                    if (timerName) {
+                        loadedTimer = loadedServices.find(s => s.name === timerName && s.busType === busType);
+                        const timerOnDisk = unitBuses.get(timerName)?.has(busType) ?? false;
+                        hasTimer = !!loadedTimer || timerOnDisk;
+                    }
                 }
 
                 const isActive = loadedSvc
                     ? (loadedSvc.activeState === 'active' || loadedSvc.activeState === 'listening')
                     : false;
                 let isFailed = loadedSvc ? (loadedSvc.activeState === 'failed') : false;
-                let labelText = favName.replace('.service', '').replace('.socket', '');
+                let labelText = unitName.replace(/\.service$/, '').replace(/\.socket$/, '');
+
+                if (!busType)
+                    labelText = `${labelText} [${_('Not found')}]`;
 
                 if (hasTimer) {
-                    timerIsActive = (loadedTimer.activeState === 'active');
-                    if (loadedTimer.activeState === 'failed')
+                    timerIsActive = loadedTimer ? (loadedTimer.activeState === 'active') : false;
+                    if (loadedTimer?.activeState === 'failed')
                         isFailed = true;
 
-                    if (timerIsActive) {
-                        const nextRun = await Systemd.getTimerNextRun(loadedTimer.objectPath, loadedTimer.busType);
+                    if (timerIsActive && loadedTimer?.objectPath) {
+                        const nextRun = await Systemd.getTimerNextRun(loadedTimer.objectPath, busType);
                         if (nextRun !== 'N/A')
                             timerText = `${_('Next run:')} ${nextRun}`;
                         else
@@ -153,7 +193,7 @@ class Indicator extends PanelMenu.Button {
                     labelText = `${labelText} [${_('FAILED')}]`;
 
                 if (isActive && loadedSvc && loadedSvc.objectPath && !isSocket) {
-                    const stats = await Systemd.getServiceStats(loadedSvc.objectPath, loadedSvc.busType, false);
+                    const stats = await Systemd.getServiceStats(loadedSvc.objectPath, busType, false);
                     const statParts = [];
 
                     if (loadedSvc.subState)
@@ -170,7 +210,7 @@ class Indicator extends PanelMenu.Button {
                 }
 
                 return {
-                    favName,
+                    unitName,
                     timerName,
                     labelText,
                     isActive,
@@ -185,6 +225,7 @@ class Indicator extends PanelMenu.Button {
 
             const buildServiceMenuItem = (data) => {
                 const item = new PopupMenu.PopupBaseMenuItem({ activate: false });
+                const hasValidBus = data.busType === 'system' || data.busType === 'user';
 
                 // 1. TEXT BLOCK (Left side)
                 const labelBox = new St.BoxLayout({
@@ -194,6 +235,8 @@ class Indicator extends PanelMenu.Button {
                 labelBox.set_style('margin-left: 8px;');
 
                 const mainLabel = new St.Label({ text: data.labelText });
+                if (!hasValidBus)
+                    mainLabel.opacity = 140;
                 labelBox.add_child(mainLabel);
 
                 if (data.hasTimer && data.timerText) {
@@ -234,6 +277,7 @@ class Indicator extends PanelMenu.Button {
                     });
 
                     timerBtn.opacity = data.timerIsActive ? 255 : 100;
+                    timerBtn.reactive = hasValidBus;
 
                     timerBtn.connect('clicked', async () => {
                         this.menu.close();
@@ -267,25 +311,12 @@ class Indicator extends PanelMenu.Button {
                     style_class: 'button',
                     style: 'margin-right: 8px; border-radius: 6px;',
                 });
+                logBtn.reactive = hasValidBus;
+                if (!hasValidBus)
+                    logBtn.opacity = 100;
                 logBtn.connect('clicked', () => {
                     this.menu.close();
-                    const terminals = [
-                        { bin: 'gnome-terminal', arg: '--' }, { bin: 'kgx', arg: '-e' },
-                        { bin: 'ptyxis', arg: '--' }, { bin: 'terminator', arg: '-x' },
-                        { bin: 'kitty', arg: '--' }, { bin: 'alacritty', arg: '-e' },
-                        { bin: 'konsole', arg: '-e' }, { bin: 'xterm', arg: '-e' },
-                    ];
-
-                    let launched = false;
-                    for (const t of terminals) {
-                        if (GLib.find_program_in_path(t.bin)) {
-                            const userArg = data.busType === 'user' ? '--user ' : '';
-                            GLib.spawn_command_line_async(`${t.bin} ${t.arg} journalctl ${userArg}-u ${data.favName} -f`);
-                            launched = true;
-                            break;
-                        }
-                    }
-                    if (!launched)
+                    if (!Systemd.openUnitLogs(data.unitName, data.busType))
                         Main.notify(_('Systemd Manager Neo'), _('Terminal emulator not found!'));
                 });
                 btnBox.add_child(logBtn);
@@ -296,22 +327,25 @@ class Indicator extends PanelMenu.Button {
                     style_class: 'button',
                     style: 'border-radius: 6px;',
                 });
+                actionBtn.reactive = hasValidBus;
+                if (!hasValidBus)
+                    actionBtn.opacity = 100;
                 actionBtn.connect('clicked', async () => {
                     this.menu.close();
                     if (data.hasTimer || data.isSocket) {
-                        Main.notify(_('Systemd Manager Neo'), _('Starting: %s').replace('%s', data.favName));
-                        const success = await Systemd.startService(data.favName, data.busType);
+                        Main.notify(_('Systemd Manager Neo'), _('Starting: %s').replace('%s', data.unitName));
+                        const success = await Systemd.startService(data.unitName, data.busType);
                         if (success)
-                            Main.notify(_('Systemd Manager Neo'), _('Started: %s').replace('%s', data.favName));
+                            Main.notify(_('Systemd Manager Neo'), _('Started: %s').replace('%s', data.unitName));
                         else
-                            Main.notify(_('Systemd Manager Neo'), _('Error starting: %s').replace('%s', data.favName));
+                            Main.notify(_('Systemd Manager Neo'), _('Error starting: %s').replace('%s', data.unitName));
                     } else {
-                        Main.notify(_('Systemd Manager Neo'), _('Restarting: %s').replace('%s', data.favName));
-                        const success = await Systemd.restartService(data.favName, data.busType);
+                        Main.notify(_('Systemd Manager Neo'), _('Restarting: %s').replace('%s', data.unitName));
+                        const success = await Systemd.restartService(data.unitName, data.busType);
                         if (success)
-                            Main.notify(_('Systemd Manager Neo'), _('Restarted: %s').replace('%s', data.favName));
+                            Main.notify(_('Systemd Manager Neo'), _('Restarted: %s').replace('%s', data.unitName));
                         else
-                            Main.notify(_('Systemd Manager Neo'), _('Error restarting: %s').replace('%s', data.favName));
+                            Main.notify(_('Systemd Manager Neo'), _('Error restarting: %s').replace('%s', data.unitName));
                     }
                 });
                 btnBox.add_child(actionBtn);
@@ -322,28 +356,34 @@ class Indicator extends PanelMenu.Button {
                     const stateSwitch = new PopupMenu.Switch(data.isActive);
                     let isReverting = false;
 
+                    stateSwitch.reactive = hasValidBus;
+                    if (!hasValidBus)
+                        stateSwitch.opacity = 100;
+
                     item.add_child(stateSwitch);
-                    item.connect('activate', () => {
-                        stateSwitch.toggle();
-                    });
-                    stateSwitch.connect('notify::state', async () => {
-                        if (isReverting)
-                            return;
+                    if (hasValidBus) {
+                        item.connect('activate', () => {
+                            stateSwitch.toggle();
+                        });
+                        stateSwitch.connect('notify::state', async () => {
+                            if (isReverting)
+                                return;
 
-                        const state = stateSwitch.state;
-                        const success = state
-                            ? await Systemd.startService(data.favName, data.busType)
-                            : await Systemd.stopService(data.favName, data.busType);
+                            const state = stateSwitch.state;
+                            const success = state
+                                ? await Systemd.startService(data.unitName, data.busType)
+                                : await Systemd.stopService(data.unitName, data.busType);
 
-                        if (success) {
-                            Main.notify(_('Systemd Manager Neo'), (state ? _('Started: %s') : _('Stopped: %s')).replace('%s', data.favName));
-                        } else {
-                            isReverting = true;
-                            stateSwitch.setToggleState(!state);
-                            isReverting = false;
-                            Main.notify(_('Systemd Manager Neo'), _('Error: Access denied or cancelled'));
-                        }
-                    });
+                            if (success) {
+                                Main.notify(_('Systemd Manager Neo'), (state ? _('Started: %s') : _('Stopped: %s')).replace('%s', data.unitName));
+                            } else {
+                                isReverting = true;
+                                stateSwitch.setToggleState(!state);
+                                isReverting = false;
+                                Main.notify(_('Systemd Manager Neo'), _('Error: Access denied or cancelled'));
+                            }
+                        });
+                    }
                 }
 
                 return item;
@@ -399,7 +439,7 @@ class Indicator extends PanelMenu.Button {
                         Main.notify(_('Systemd Manager Neo'), _('Starting group: %s').replace('%s', groupName));
                         let successCount = 0;
                         for (const data of groupItemsData) {
-                            if (await Systemd.startService(data.favName, data.busType))
+                            if (data.busType && await Systemd.startService(data.unitName, data.busType))
                                 successCount++;
                         }
                         Main.notify(_('Systemd Manager Neo'), _('Group started: %s (%d/%d)').replace('%s', groupName).replace('%d', successCount).replace('%d', groupServices.length));
@@ -412,7 +452,7 @@ class Indicator extends PanelMenu.Button {
                         Main.notify(_('Systemd Manager Neo'), _('Stopping group: %s').replace('%s', groupName));
                         let successCount = 0;
                         for (const data of groupItemsData) {
-                            if (await Systemd.stopService(data.favName, data.busType))
+                            if (data.busType && await Systemd.stopService(data.unitName, data.busType))
                                 successCount++;
                         }
                         Main.notify(_('Systemd Manager Neo'), _('Group stopped: %s (%d/%d)').replace('%s', groupName).replace('%d', successCount).replace('%d', groupServices.length));
