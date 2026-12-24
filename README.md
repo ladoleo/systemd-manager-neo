@@ -1,16 +1,17 @@
 # 😈 Systemd Manager Neo
 
-**Systemd Manager Neo** is a sophisticated GNOME Shell extension designed for power users, developers, and sysadmins who need instant control over their system services, timers, and sockets. It brings the power of `systemctl` to your top panel and provides a full-fledged native libadwaita dashboard for deep system management.
+Systemd Manager Neo is a lightweight GNOME Shell extension for power users, developers, and sysadmins who need instant control over systemd services, timers, and sockets. It brings native `systemd` management to your top panel and pairs it with a full Libadwaita dashboard — with zero background CPU drain.
 
 ## ✨ Key Features
 
-* **🎛️ Full Unit Details Dashboard [NEW]**: Clicking any favorite or available unit in the Preferences now opens a dedicated, sliding dashboard! Monitor live Active/Sub states, real-time Uptime, and RAM usage. 
-* **⚡ Complete Runtime & Boot Controls [NEW]**: Not just Start/Stop! You can now Restart services, and completely configure Startup behavior (**Enable/Disable** at boot) right from the UI.
-* **🛡️ Sandbox-Proof Authentication [NEW]**: Running the GNOME Extensions app via Flatpak? No problem. We built an intelligent fallback mechanism utilizing `pkexec` to guarantee you can securely authenticate and manage system-level units, bypassing strict sandbox restrictions.
-* **🔌 Timers & Sockets Support [NEW]**: Full support for `.timer` and `.socket` units. View next run times, toggle schedules, or manage socket-activated services natively.
-* **📜 One-Click Logs & Paths [NEW]**: Instantly launch `journalctl -f` for a specific unit in your preferred terminal emulator, or securely copy the absolute unit file path to your clipboard with one click.
-* **📁 Typed Service Groups**: Create custom, isolated groups explicitly for Services, Timers, Sockets, or Mixed units. Group titles automatically change color to alert you if a child unit enters a `FAILED` state (Zero background CPU drain!).
-* **🔍 Advanced Filtering**: Effortlessly search through hundreds of system units. Filter by **Type** (Services/Timers/Sockets), **Bus** (System/User), and **State** (Enabled/Disabled). Use "Load More" or "Load All" for buttery-smooth pagination.
+- 🎛️ **Full Unit Details Dashboard:** Clicking any favorite or available unit in Preferences opens a sliding dashboard showing live Active/Sub states, Uptime, RAM usage, and unit file path.
+- ⚡ **Complete Runtime & Boot Controls:** Start, stop, and restart units, or configure boot behavior (Enable/Disable) directly from the UI.
+- 🛡️ **Pure Native D-Bus & Polkit:** Communicates directly with `org.freedesktop.systemd1` over D-Bus using interactive Polkit authorization — no `pkexec` hacks and no background polling.
+- 👤 **Full System & User Scope Support:** Seamlessly manages both system-wide and `systemd --user` units (including stopped, manually started, and symlinked units) with persisted bus scopes.
+- 🔌 **Timers & Sockets Support:** View next run times for `.timer` units, toggle schedules independently, and monitor `.socket` units.
+- 📜 **One-Click Logs & Paths:** Instantly launch `journalctl -f` in your terminal emulator (automatically adding `--user` for user units) or copy the unit file path with one click.
+- 📁 **Typed Service Groups:** Group units by Services, Timers, Sockets, or Mixed profiles with batch **Start All / Stop All** controls and red visual alerts whenever a unit enters a `FAILED` state.
+- 🔍 **Advanced Filtering:** Quickly search and filter hundreds of units by Type (Services/Timers/Sockets), Bus (System/User), and State (Enabled/Disabled).
 
 ## 💡 How to Use the Dashboard & Groups
 
